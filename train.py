@@ -1,34 +1,29 @@
 """This module is used to train the Srnet model.
 
-Trains SRNet on the DiffHide ImageNet cover/stego PNGs exported by
-evaluate_v3.py:
+Trains SRNet on DiffHide containers already split into folders:
 
-    SRC/imagenet/{cover,stego}/NNNNNN.png
+    DATA_ROOT/train/{cover,stego}/
+    DATA_ROOT/validation/{cover,stego}/
+    DATA_ROOT/test/{cover,stego}/        (used by test.py only)
 
-Those folders have no train/val/test split, so on first run this script
-builds one under SRC/imagenet_split/{train,val,test}/{cover,stego}/ using
-symlinks (no copies). A cover and its stego always go to the same split.
-Links are renamed 000000.png, 000001.png, ... within each split, matching
-the NNNNNN.png layout DatasetLoad was used with before.
+Cover and stego files must have the same names in each split.
 
-test_srnet.py then tests the trained model on SRC/imagenet_split/test
-(in-distribution) and on SRC/div2k (cross-dataset).
+Changes from the previous version:
+  - No split is built; the train/validation/test folders are used directly.
+  - Learning-rate schedule set here (LR_DROP_EPOCHS) instead of
+    utils.adjust_learning_rate, which divided the rate by 10 every 30 epochs.
+  - Outputs go to DATA_ROOT/srnet_runs/RUN_NAME.
+  - RGB PNGs are converted to one-channel gray (channel mean, kept as float)
+    inside the transform, because the model takes a single channel.
 
-Earlier fixes kept from the previous revision:
-  1. Single optimizer.step() per iteration.
-  2. Lossless augmentation only (90-degree rotations and flips).
-  3. Dataset size reporting at startup.
-  4. Per-epoch CSV of train/valid loss and accuracy.
-  5. FRESH_START to ignore old checkpoints.
-  6. Overfit check.
-
-The model, loss, and optimizer choice are unchanged.
+Kept: single optimizer.step(), lossless augmentation option, size reporting,
+per-epoch CSV, FRESH_START, overfit check, best.pt by validation loss.
+The model, loss, and optimizer are unchanged.
 """
 
 import csv
 import logging
 import os
-import random
 import sys
 import time
 
@@ -44,7 +39,6 @@ from opts.options import arguments
 from model.model import Srnet
 from utils.utils import (
     latest_checkpoint,
-    adjust_learning_rate,
     weights_init,
     saver,
 )
@@ -52,32 +46,24 @@ from utils.utils import (
 # ──────────────────────────────────────────────────────────
 #  Config — paths and hyperparameters set directly here
 # ──────────────────────────────────────────────────────────
-SRC = ("/home/p522p287/scratch/CODE/Li-GAN/training/"
-       "new_hiding_and_revealing_network_global_imagenet_lensless__v3_global/"
-       "evaluation/srnet_png")
+# Full path of the DiffHide-Global folder (run `pwd` inside it and paste here)
+DATA_ROOT = "/home/p522p287/scratch/CODE/Li-GAN/results/coco_steganalysis_207807/DiffHide-Global"
 
-# Source pairs (no split) and the split that is built from them
-TRAIN_SOURCE = os.path.join(SRC, "imagenet")          # cover/ and stego/
-DATA_ROOT    = os.path.join(SRC, "imagenet_split")    # train/ val/ test/
+TRAIN_DIR = os.path.join(DATA_ROOT, "train")
+VALID_DIR = os.path.join(DATA_ROOT, "validation")
 
-# Split fractions of the ImageNet pairs; the rest is the held-out test split
-TRAIN_FRAC = 0.80
-VAL_FRAC   = 0.10
-SPLIT_SEED = 0
-
-COVER_PATH       = os.path.join(DATA_ROOT, "train", "cover")
-STEGO_PATH       = os.path.join(DATA_ROOT, "train", "stego")
-VALID_COVER_PATH = os.path.join(DATA_ROOT, "val", "cover")
-VALID_STEGO_PATH = os.path.join(DATA_ROOT, "val", "stego")
+COVER_PATH       = os.path.join(TRAIN_DIR, "cover")
+STEGO_PATH       = os.path.join(TRAIN_DIR, "stego")
+VALID_COVER_PATH = os.path.join(VALID_DIR, "cover")
+VALID_STEGO_PATH = os.path.join(VALID_DIR, "stego")
 
 # Number of PAIRS in each split. None = count the files automatically.
 TRAIN_SIZE = None
 VAL_SIZE   = None
 
 # ---- Run identity ----
-# Outputs live next to the PNGs, inside the evaluation folder of the run.
-OUTPUT_ROOT = os.path.join(SRC, "srnet_runs")
-RUN_NAME    = "train_imagenet"
+OUTPUT_ROOT = os.path.join(DATA_ROOT, "srnet_runs")
+RUN_NAME    = "srnet"
 RUN_DIR     = os.path.join(OUTPUT_ROOT, RUN_NAME)
 
 # Trailing slash: saver() and the checkpoint loader join with "+"
@@ -87,6 +73,7 @@ CHECKPOINTS_DIR = os.path.join(RUN_DIR, "checkpoints") + os.sep
 BATCH_SIZE = 8
 LR         = 1e-3
 NUM_EPOCHS = 100
+LR_DROP_EPOCHS = [70, 90]   # learning rate x0.1 at each of these epochs
 
 # ---- Diagnostics ----
 FRESH_START = True
@@ -102,60 +89,11 @@ CHECK_EPOCH = 20
 IMG_EXT = (".png", ".pgm", ".jpg", ".jpeg")
 
 
-def build_split():
-    """Create DATA_ROOT/{train,val,test}/{cover,stego} as symlinks into
-    TRAIN_SOURCE. Skipped if the split already exists."""
-    done_flag = os.path.join(DATA_ROOT, "split_info.txt")
-    if os.path.isfile(done_flag):
-        print(f"Using existing split: {DATA_ROOT}")
-        return
-
-    src_c = os.path.join(TRAIN_SOURCE, "cover")
-    src_s = os.path.join(TRAIN_SOURCE, "stego")
-    for d in (src_c, src_s):
-        if not os.path.isdir(d):
-            sys.exit(f"Source folder not found: {d}")
-
-    cov = {f for f in os.listdir(src_c) if f.lower().endswith(IMG_EXT)}
-    stg = {f for f in os.listdir(src_s) if f.lower().endswith(IMG_EXT)}
-    names = sorted(cov & stg)
-    if not names:
-        sys.exit(f"No matching cover/stego file names in {TRAIN_SOURCE}")
-    if len(names) != len(cov) or len(names) != len(stg):
-        print(f"[WARN] {len(cov)} covers, {len(stg)} stegos, {len(names)} matched. "
-              "Using matched pairs only.")
-
-    rng = random.Random(SPLIT_SEED)
-    rng.shuffle(names)
-    n = len(names)
-    n_tr = int(round(TRAIN_FRAC * n))
-    n_va = int(round(VAL_FRAC * n))
-    splits = {
-        "train": names[:n_tr],
-        "val":   names[n_tr:n_tr + n_va],
-        "test":  names[n_tr + n_va:],
-    }
-
-    lines = [f"source: {TRAIN_SOURCE}", f"seed: {SPLIT_SEED}",
-             "split  new_name  original_name"]
-    for split, files in splits.items():
-        for sub in ("cover", "stego"):
-            os.makedirs(os.path.join(DATA_ROOT, split, sub), exist_ok=True)
-        for i, f in enumerate(sorted(files)):
-            ext = os.path.splitext(f)[1].lower()
-            new = f"{i:06d}{ext}"
-            for sub, src in (("cover", src_c), ("stego", src_s)):
-                dst = os.path.join(DATA_ROOT, split, sub, new)
-                if os.path.lexists(dst):
-                    os.remove(dst)
-                os.symlink(os.path.join(src, f), dst)
-            lines.append(f"{split}  {new}  {f}")
-
-    with open(done_flag, "w") as fh:
-        fh.write("\n".join(lines) + "\n")
-    print(f"Built split in {DATA_ROOT}: "
-          f"train {len(splits['train'])}, val {len(splits['val'])}, "
-          f"test {len(splits['test'])} pairs")
+def set_learning_rate(optimizer, epoch):
+    """LR for this epoch: LR, then x0.1 at each epoch in LR_DROP_EPOCHS."""
+    lr = LR * (0.1 ** sum(epoch >= e for e in LR_DROP_EPOCHS))
+    for g in optimizer.param_groups:
+        g["lr"] = lr
 
 
 def _count_pairs(d):
@@ -168,31 +106,57 @@ def _count_pairs(d):
     return n
 
 
-def build_train_transform(augment: bool):
-    """Lossless augmentation only: 90-degree rotations and mirror flips."""
-    if not augment:
-        return transforms.ToTensor()
+def _check_names(cdir, sdir, name):
+    """Cover and stego must contain the same file names."""
+    c = {f for f in os.listdir(cdir) if f.lower().endswith(IMG_EXT)}
+    s = {f for f in os.listdir(sdir) if f.lower().endswith(IMG_EXT)}
+    if c != s:
+        sys.exit(f"{name}: cover and stego file names differ "
+                 f"({len(c)} covers, {len(s)} stegos, {len(c & s)} common).")
 
-    return transforms.Compose([
-        transforms.ToPILImage(),
-        transforms.RandomChoice([
-            transforms.Lambda(lambda im: im),
-            transforms.Lambda(lambda im: im.transpose(Image.ROTATE_90)),
-            transforms.Lambda(lambda im: im.transpose(Image.ROTATE_180)),
-            transforms.Lambda(lambda im: im.transpose(Image.ROTATE_270)),
-        ]),
-        transforms.RandomHorizontalFlip(),
-        transforms.ToTensor(),
-    ])
+
+class ToGrayTensor:
+    """RGB or gray image (numpy array or PIL) -> float tensor (1, H, W) in [0, 1].
+
+    RGB is converted by the unweighted channel mean, kept as float so that
+    +/-1 changes in a single channel are not rounded away. test.py uses the
+    same conversion (RGB_TO_GRAY = "mean").
+
+    With augment=True, applies a random 90-degree rotation and horizontal
+    flip (lossless: pixel positions are permuted, not resampled).
+    """
+
+    def __init__(self, augment=False):
+        self.augment = augment
+
+    def __call__(self, img):
+        a = np.asarray(img)
+        if a.ndim == 3:
+            a = a[:, :, :3].astype(np.float32).mean(axis=2)
+        a = a.astype(np.float32)
+        if a.max() > 1.0:
+            a = a / 255.0
+        if self.augment:
+            a = np.rot90(a, np.random.randint(4))
+            if np.random.rand() < 0.5:
+                a = a[:, ::-1]
+        return torch.from_numpy(np.ascontiguousarray(a)).unsqueeze(0)
+
+
+def build_train_transform(augment: bool):
+    return ToGrayTensor(augment=augment)
+
+
+def build_eval_transform():
+    return ToGrayTensor(augment=False)
 
 
 def init_curve_csv(path):
-    if not os.path.exists(path):
-        with open(path, "w", newline="") as f:
-            csv.writer(f).writerow(
-                ["epoch", "train_loss", "valid_loss",
-                 "train_acc", "valid_acc", "lr", "epoch_seconds"]
-            )
+    with open(path, "w", newline="") as f:
+        csv.writer(f).writerow(
+            ["epoch", "train_loss", "valid_loss",
+             "train_acc", "valid_acc", "lr", "epoch_seconds"]
+        )
 
 
 def append_curve_csv(path, row):
@@ -202,7 +166,11 @@ def append_curve_csv(path, row):
 
 if __name__ == "__main__":
 
-    build_split()
+    for d in (COVER_PATH, STEGO_PATH, VALID_COVER_PATH, VALID_STEGO_PATH):
+        if not os.path.isdir(d):
+            sys.exit(f"Folder not found: {d}\nSet DATA_ROOT at the top of train.py.")
+    _check_names(COVER_PATH, STEGO_PATH, "train")
+    _check_names(VALID_COVER_PATH, VALID_STEGO_PATH, "validation")
 
     opt = arguments()
     opt.cover_path       = COVER_PATH
@@ -216,12 +184,6 @@ if __name__ == "__main__":
 
     opt.train_size = TRAIN_SIZE if TRAIN_SIZE is not None else _count_pairs(COVER_PATH)
     opt.val_size   = VAL_SIZE   if VAL_SIZE   is not None else _count_pairs(VALID_COVER_PATH)
-
-    for _c, _s, _name in ((COVER_PATH, STEGO_PATH, "train"),
-                          (VALID_COVER_PATH, VALID_STEGO_PATH, "val")):
-        _nc, _ns = _count_pairs(_c), _count_pairs(_s)
-        if _nc != _ns:
-            sys.exit(f"{_name}: cover has {_nc} images but stego has {_ns}.")
 
     os.makedirs(RUN_DIR, exist_ok=True)
     logging.basicConfig(
@@ -244,8 +206,17 @@ if __name__ == "__main__":
         opt.valid_cover_path,
         opt.valid_stego_path,
         opt.val_size,
-        transform=transforms.ToTensor(),
+        transform=build_eval_transform(),
     )
+
+    # Check what actually reaches the network
+    _s = train_data[0]
+    print(f"  sample tensor : cover {tuple(_s['cover'].shape)}, "
+          f"range [{float(_s['cover'].min()):.3f}, {float(_s['cover'].max()):.3f}], "
+          f"mean |stego-cover| {float((_s['stego'] - _s['cover']).abs().mean()) * 255:.3f} levels",
+          flush=True)
+    if float((_s["stego"] - _s["cover"]).abs().max()) == 0:
+        print("[WARN] first training pair is identical after loading.")
 
     train_loader = DataLoader(train_data, batch_size=opt.batch_size, shuffle=True)
     valid_loader = DataLoader(val_data, batch_size=opt.batch_size, shuffle=False)
@@ -258,20 +229,15 @@ if __name__ == "__main__":
     print(f"  curves        : {CURVE_CSV}")
     print("-" * 66)
     print("DATA")
-    print(f"  source        : {TRAIN_SOURCE}")
-    print(f"  split root    : {DATA_ROOT}")
+    print(f"  root          : {DATA_ROOT}")
     print(f"  train_size    : {opt.train_size}   val_size: {opt.val_size}")
     print(f"  train pairs   : {len(train_data)}   batches: {len(train_loader)}")
     print(f"  val pairs     : {len(val_data)}   batches: {len(valid_loader)}")
     print(f"  batch size    : {opt.batch_size}  (each batch yields {2*opt.batch_size} images: cover+stego)")
     print(f"  augmentation  : {'lossless 90-deg rotations + flips' if AUGMENT else 'DISABLED'}")
-    print(f"  learning rate : {opt.lr}")
+    print(f"  learning rate : {opt.lr}, x0.1 at epochs {LR_DROP_EPOCHS}")
     print(f"  epochs        : {opt.num_epochs}")
-    print("=" * 66)
-
-    if len(train_loader) <= 1:
-        print("\n[WARN] Only one training batch per epoch. Check opt.train_size")
-        print("       and the dataset paths.\n")
+    print("=" * 66, flush=True)
 
     model = Srnet()
     model = model.apply(weights_init)
@@ -290,10 +256,8 @@ if __name__ == "__main__":
     if not check_point:
         START_EPOCH = 1
         os.makedirs(opt.checkpoints_dir, exist_ok=True)
-        if FRESH_START:
-            print("FRESH_START=True -- ignoring any existing checkpoints.")
-        else:
-            print("No checkpoints found!!, Retraining started... ")
+        print("FRESH_START=True -- ignoring any existing checkpoints." if FRESH_START
+              else "No checkpoints found!!, Retraining started... ")
     else:
         pth = opt.checkpoints_dir + "net_" + str(check_point) + ".pt"
         ckpt = torch.load(pth)
@@ -308,7 +272,8 @@ if __name__ == "__main__":
     best_epoch = 0
 
     print(f"\nchance-level loss (ln 2) = {np.log(2):.5f}")
-    print("training loss must fall clearly below this for learning to be happening\n")
+    print("training loss must fall clearly below this for learning to be happening\n",
+          flush=True)
 
     for epoch in range(START_EPOCH, opt.num_epochs + 1):
         training_loss = []
@@ -318,7 +283,7 @@ if __name__ == "__main__":
 
         model.train()
         st_time = time.time()
-        adjust_learning_rate(optimizer, epoch)
+        set_learning_rate(optimizer, epoch)
 
         for i, train_batch in enumerate(train_loader):
             cover = train_batch["cover"].to(device)
@@ -339,14 +304,6 @@ if __name__ == "__main__":
             prediction = outputs.data.max(1)[1]
             accuracy = prediction.eq(labels.data).sum() * 100.0 / labels.size()[0]
             training_accuracy.append(accuracy.item())
-
-            sys.stdout.write(
-                f"\r Epoch:{epoch}/{opt.num_epochs}"
-                f" Batch:{i+1}/{len(train_loader)}"
-                f" Loss:{training_loss[-1]:.4f}"
-                f" Acc:{training_accuracy[-1]:.2f}"
-                f" LR:{optimizer.param_groups[0]['lr']:.6f}"
-            )
 
         end_time = time.time()
 
@@ -379,9 +336,10 @@ if __name__ == "__main__":
             f"Valid Loss:{avg_valid_loss:.5f}. "
             f"Train Acc:{avg_train_acc:.2f} "
             f"Valid Acc:{avg_valid_acc:.2f} "
+            f"LR:{optimizer.param_groups[0]['lr']:.0e} "
             f"({epoch_seconds:.1f}s)"
         )
-        print("\n", message)
+        print(message, flush=True)
         logging.info(message)
 
         append_curve_csv(CURVE_CSV, [
@@ -392,11 +350,10 @@ if __name__ == "__main__":
 
         if epoch == CHECK_EPOCH and best_train_acc < OVERFIT_TARGET_ACC:
             print("\n" + "!" * 66)
-            print(f"[DIAGNOSTIC] After {CHECK_EPOCH} epochs, best training accuracy is")
-            print(f"  {best_train_acc:.2f}% -- below {OVERFIT_TARGET_ACC:.0f}%. The network is not")
-            print("  fitting the training data. Check the learning rate, what")
-            print("  dataset.py does with 128x128 RGB input, and cover/stego pairing.")
-            print("!" * 66 + "\n")
+            print(f"[DIAGNOSTIC] After {CHECK_EPOCH} epochs, best training accuracy is "
+                  f"{best_train_acc:.2f}%, below {OVERFIT_TARGET_ACC:.0f}%.")
+            print("  The detector is not fitting the training data yet.")
+            print("!" * 66 + "\n", flush=True)
 
         state = {
             "epoch": epoch,
@@ -412,7 +369,6 @@ if __name__ == "__main__":
 
         saver(state, opt.checkpoints_dir, epoch)
 
-        # Also keep the checkpoint with the lowest validation loss
         if avg_valid_loss < best_valid_loss:
             best_valid_loss = avg_valid_loss
             best_epoch = epoch

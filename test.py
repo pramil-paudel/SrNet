@@ -1,8 +1,8 @@
 """This module is used to test the Srnet model.
 
-Tests the SRNet trained by train_srnet.py on:
-  - imagenet_test : SRC/imagenet_split/test  (held-out ImageNet pairs, main result)
-  - div2k         : SRC/div2k                (cross-dataset)
+Tests the SRNet trained by train.py on DATA_ROOT/test (and any other
+folders listed in TEST_SETS). RGB PNGs are converted to gray by the channel
+mean, the same conversion train.py uses.
 
 Each test set gets its own ROC plot, ROC csv and score csv, plus one
 combined summary (srnet_test_summary.csv) in the run folder.
@@ -30,19 +30,18 @@ from model.model import Srnet
 # ──────────────────────────────────────────────────────────
 #  Config
 # ──────────────────────────────────────────────────────────
-SRC = ("/home/p522p287/scratch/CODE/Li-GAN/training/"
-       "new_hiding_and_revealing_network_global_imagenet_lensless__v3_global/"
-       "evaluation/srnet_png")
+# Must match DATA_ROOT and RUN_NAME in train.py
+DATA_ROOT = "/home/p522p287/scratch/CODE/Li-GAN/results/coco_steganalysis_207807/DiffHide-Global"
 
 # name -> folder containing cover/ and stego/
 TEST_SETS = {
-    "imagenet_test": os.path.join(SRC, "imagenet_split", "test"),
-    "div2k":         os.path.join(SRC, "div2k"),
+    "test": os.path.join(DATA_ROOT, "test"),
+    # Optional cross-dataset test, e.g. the DIV2K containers:
+    # "div2k": "/home/p522p287/scratch/CODE/Li-GAN/training/new_hiding_and_revealing_network_global_imagenet_lensless__v3_global/evaluation/srnet_png/div2k",
 }
 
-# Must match train_srnet.py
-OUTPUT_ROOT = os.path.join(SRC, "srnet_runs")
-RUN_NAME    = "train_imagenet"
+OUTPUT_ROOT = os.path.join(DATA_ROOT, "srnet_runs")
+RUN_NAME    = "srnet"
 RUN_DIR     = os.path.join(OUTPUT_ROOT, RUN_NAME)
 
 # "best" = lowest validation loss (RUN_DIR/best.pt); an integer = that epoch
@@ -228,7 +227,7 @@ def main():
                  label=f"{r['test_set']} (AUC {r['auc']:.3f}, P_E {r['pe']:.3f})")
     plt.plot([0, 1], [0, 1], "k--", lw=1.5)
     plt.xlabel("False Positive Rate"); plt.ylabel("True Positive Rate")
-    plt.title("SRNet trained on ImageNet containers")
+    plt.title(f"SRNet: {os.path.basename(DATA_ROOT.rstrip('/'))}")
     plt.legend(loc="lower right"); plt.grid(alpha=0.3); plt.tight_layout()
     plt.savefig(os.path.join(RUN_DIR, "srnet_test_roc_all.png"), dpi=150); plt.close()
 
