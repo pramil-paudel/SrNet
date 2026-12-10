@@ -30,8 +30,20 @@ from model.model import Srnet
 # ──────────────────────────────────────────────────────────
 #  Config
 # ──────────────────────────────────────────────────────────
-# Must match DATA_ROOT and RUN_NAME in train.py
-DATA_ROOT = "/home/p522p287/scratch/CODE/Li-GAN/results/coco_steganalysis_207807/DiffHide-Global"
+# One entry per model: name -> data folder with {train,validation,test}/{cover,stego}.
+# Choose the model per job:  MODEL=TRPSteg-L python3 train.py
+DATA_FOLDERS = {
+    "DiffHide-Global": "/home/p522p287/scratch/CODE/Li-GAN/results/coco_steganalysis_207807/DiffHide-Global",
+    "DiffHide-Swin":   "/path/to/DiffHide-Swin",     # set this
+    "TRPSteg-L":       "/path/to/TRPSteg-L",         # set this
+}
+# Results: RESULTS_ROOT/<MODEL>/  (one folder per model, never overwritten)
+RESULTS_ROOT = "/home/p522p287/scratch/CODE/Li-GAN/results/srnet_results"
+
+MODEL = os.environ.get("MODEL", "DiffHide-Global")
+if MODEL not in DATA_FOLDERS:
+    sys.exit(f"Unknown MODEL '{MODEL}'. Choose one of: {list(DATA_FOLDERS)}")
+DATA_ROOT = DATA_FOLDERS[MODEL]
 
 # name -> folder containing cover/ and stego/
 TEST_SETS = {
@@ -40,8 +52,8 @@ TEST_SETS = {
     # "div2k": "/home/p522p287/scratch/CODE/Li-GAN/training/new_hiding_and_revealing_network_global_imagenet_lensless__v3_global/evaluation/srnet_png/div2k",
 }
 
-OUTPUT_ROOT = os.path.join(DATA_ROOT, "srnet_runs")
-RUN_NAME    = "srnet"
+OUTPUT_ROOT = RESULTS_ROOT
+RUN_NAME    = MODEL
 RUN_DIR     = os.path.join(OUTPUT_ROOT, RUN_NAME)
 
 # "best" = lowest validation loss (RUN_DIR/best.pt); an integer = that epoch

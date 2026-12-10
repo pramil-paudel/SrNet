@@ -8,6 +8,14 @@
 #SBATCH --gres=gpu:1
 #SBATCH --time=02:00:00
 #SBATCH --output=slurm-%j.out
-python3 train.py
-python3 test.py
-#python3 sanity_check_srnet.py
+if [ -z "$1" ]; then
+  echo "Give the model folder name: sbatch SRNET_run.sh TRPSteg-L"; exit 1
+fi
+export MODEL="$1"
+echo "MODEL = $MODEL"
+
+source /scratch/p522p287/ENV/bin/activate
+module load python/3.10.14
+
+python3 -u train.py
+python3 -u test.py

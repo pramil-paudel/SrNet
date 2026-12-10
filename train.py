@@ -12,7 +12,9 @@ Changes from the previous version:
   - No split is built; the train/validation/test folders are used directly.
   - Learning-rate schedule set here (LR_DROP_EPOCHS) instead of
     utils.adjust_learning_rate, which divided the rate by 10 every 30 epochs.
-  - Outputs go to DATA_ROOT/srnet_runs/RUN_NAME.
+  - One results folder per model: RESULTS_ROOT/<MODEL>.
+    A folder that already has results is never overwritten.
+    run_config.txt records the settings.
   - RGB PNGs are converted to one-channel gray (channel mean, kept as float)
     inside the transform, because the model takes a single channel.
 
@@ -46,8 +48,20 @@ from utils.utils import (
 # ──────────────────────────────────────────────────────────
 #  Config — paths and hyperparameters set directly here
 # ──────────────────────────────────────────────────────────
-# Full path of the DiffHide-Global folder (run `pwd` inside it and paste here)
-DATA_ROOT = "/home/p522p287/scratch/CODE/Li-GAN/results/coco_steganalysis_207807/DiffHide-Global"
+# One entry per model: name -> data folder with {train,validation,test}/{cover,stego}.
+# Choose the model per job:  MODEL=TRPSteg-L python3 train.py
+DATA_FOLDERS = {
+    "DiffHide-Global": "/home/p522p287/scratch/CODE/Li-GAN/results/coco_steganalysis_207807/DiffHide-Global",
+    "DiffHide-Swin":   "/home/p522p287/scratch/CODE/Li-GAN/results/coco_steganalysis_207807/DiffHide-Swin",
+    "TRPSteg-L":       "/home/p522p287/scratch/CODE/Li-GAN/results/coco_steganalysis_207807/TRPSteg-L",
+}
+# Results: RESULTS_ROOT/<MODEL>/  (one folder per model, never overwritten)
+RESULTS_ROOT = "/home/p522p287/scratch/CODE/Li-GAN/results/srnet_results"
+
+MODEL = os.environ.get("MODEL", "DiffHide-Global")
+if MODEL not in DATA_FOLDERS:
+    sys.exit(f"Unknown MODEL '{MODEL}'. Choose one of: {list(DATA_FOLDERS)}")
+DATA_ROOT = DATA_FOLDERS[MODEL]
 
 TRAIN_DIR = os.path.join(DATA_ROOT, "train")
 VALID_DIR = os.path.join(DATA_ROOT, "validation")
@@ -62,8 +76,8 @@ TRAIN_SIZE = None
 VAL_SIZE   = None
 
 # ---- Run identity ----
-OUTPUT_ROOT = os.path.join(DATA_ROOT, "srnet_runs")
-RUN_NAME    = "srnet"
+OUTPUT_ROOT = RESULTS_ROOT
+RUN_NAME    = MODEL
 RUN_DIR     = os.path.join(OUTPUT_ROOT, RUN_NAME)
 
 # Trailing slash: saver() and the checkpoint loader join with "+"
@@ -185,7 +199,15 @@ if __name__ == "__main__":
     opt.train_size = TRAIN_SIZE if TRAIN_SIZE is not None else _count_pairs(COVER_PATH)
     opt.val_size   = VAL_SIZE   if VAL_SIZE   is not None else _count_pairs(VALID_COVER_PATH)
 
+    if os.path.exists(CURVE_CSV):
+        sys.exit(f"Run folder already has results: {RUN_DIR}\n"
+                 "Rename or move it to rerun this model; nothing was overwritten.")
     os.makedirs(RUN_DIR, exist_ok=True)
+    with open(os.path.join(RUN_DIR, "run_config.txt"), "w") as fh:
+        fh.write(f"data_root: {DATA_ROOT}\nrun_name: {RUN_NAME}\n"
+                 f"batch_size: {BATCH_SIZE}\nlr: {LR}\nlr_drop_epochs: {LR_DROP_EPOCHS}\n"
+                 f"epochs: {NUM_EPOCHS}\naugment: {AUGMENT}\ninput: gray (RGB channel mean)\n"
+                 f"started: {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
     logging.basicConfig(
         filename=LOG_FILE,
         format="%(asctime)s %(message)s",
