@@ -1,35 +1,26 @@
 """This module is used to train the Srnet model.
 
-Revised for diagnostic use. Changes from the original, with reasons:
+Trains SRNet on the DiffHide ImageNet cover/stego PNGs exported by
+evaluate_v3.py:
 
-  1. REMOVED the duplicate optimizer.step(). Adamax advances its moment
-     estimates on every call, so stepping twice applied a second update
-     from stale gradients and corrupted optimizer state each iteration.
-     This is the most likely cause of loss never leaving ln(2)=0.69315.
+    SRC/imagenet/{cover,stego}/NNNNNN.png
 
-  2. REPLACED RandomRotation(degrees=90). A scalar `degrees` means a
-     random angle in [-90, +90], NOT multiples of 90 -- arbitrary-angle
-     rotation resamples the pixel grid and damages the exact local pixel
-     relationships SRNet's residual layers depend on. Now uses only
-     lossless transforms (90-degree multiples and flips), which are pure
-     index permutations. AUGMENT=False disables augmentation entirely so
-     train and validation see identical processing -- recommended for a
-     first diagnostic run.
+Those folders have no train/val/test split, so on first run this script
+builds one under SRC/imagenet_split/{train,val,test}/{cover,stego}/ using
+symlinks (no copies). A cover and its stego always go to the same split.
+Links are renamed 000000.png, 000001.png, ... within each split, matching
+the NNNNNN.png layout DatasetLoad was used with before.
 
-  3. ADDED dataset size reporting at startup, so a one-batch-per-epoch
-     data loading problem is visible immediately rather than inferred
-     later from metric granularity.
+test_srnet.py then tests the trained model on SRC/imagenet_split/test
+(in-distribution) and on SRC/div2k (cross-dataset).
 
-  4. ADDED per-epoch CSV logging of train/valid loss and accuracy, so
-     convergence curves can be plotted directly.
-
-  5. ADDED FRESH_START to ignore existing checkpoints, preventing a
-     silent resume from a previous run's corrupted optimizer state.
-
-  6. ADDED an overfit check. On a small dataset a WORKING detector must
-     be able to drive training accuracy well above chance. If training
-     accuracy stays at ~50% on a few hundred pairs, the problem is
-     mechanical, not a matter of dataset scale.
+Earlier fixes kept from the previous revision:
+  1. Single optimizer.step() per iteration.
+  2. Lossless augmentation only (90-degree rotations and flips).
+  3. Dataset size reporting at startup.
+  4. Per-epoch CSV of train/valid loss and accuracy.
+  5. FRESH_START to ignore old checkpoints.
+  6. Overfit check.
 
 The model, loss, and optimizer choice are unchanged.
 """
@@ -37,6 +28,7 @@ The model, loss, and optimizer choice are unchanged.
 import csv
 import logging
 import os
+import random
 import sys
 import time
 
@@ -60,36 +52,36 @@ from utils.utils import (
 # ──────────────────────────────────────────────────────────
 #  Config — paths and hyperparameters set directly here
 # ──────────────────────────────────────────────────────────
-# Dataset produced by generate_steganalysis_dataset.py. Its layout is
-#   DATA_ROOT/{train,val,test}/{cover,stego}/NNNNNN.png
-# with filenames corresponding one-to-one across cover/ and stego/.
-DATA_ROOT = "/home/p522p287/scratch/DATA/STEN_DATA_LENSLESS/STEGANALYSIS/imagenet_diffhide/"
+SRC = ("/home/p522p287/scratch/CODE/Li-GAN/training/"
+       "new_hiding_and_revealing_network_global_imagenet_lensless__v3_global/"
+       "evaluation/srnet_png")
+
+# Source pairs (no split) and the split that is built from them
+TRAIN_SOURCE = os.path.join(SRC, "imagenet")          # cover/ and stego/
+DATA_ROOT    = os.path.join(SRC, "imagenet_split")    # train/ val/ test/
+
+# Split fractions of the ImageNet pairs; the rest is the held-out test split
+TRAIN_FRAC = 0.80
+VAL_FRAC   = 0.10
+SPLIT_SEED = 0
 
 COVER_PATH       = os.path.join(DATA_ROOT, "train", "cover")
 STEGO_PATH       = os.path.join(DATA_ROOT, "train", "stego")
 VALID_COVER_PATH = os.path.join(DATA_ROOT, "val", "cover")
 VALID_STEGO_PATH = os.path.join(DATA_ROOT, "val", "stego")
 
-# Number of PAIRS in each split. Must not exceed what is on disk --
-# set to None to count the files automatically.
+# Number of PAIRS in each split. None = count the files automatically.
 TRAIN_SIZE = None
 VAL_SIZE   = None
 
 # ---- Run identity ----
-# Each dataset (amplification factor) gets its own output directory, so
-# runs never overwrite each other's checkpoints, curves, or logs.
-# RUN_NAME is derived from DATA_ROOT, which keeps the two in sync
-# automatically: point DATA_ROOT at the 4x dataset and outputs land in a
-# 4x run directory without a second edit to remember.
-#
-# This matters here specifically. With a shared ./checkpoints/, the 4x
-# run's net_100.pt would be silently overwritten by the next factor, and
-# test_srnet.py would then load the wrong model without complaint.
-OUTPUT_ROOT = "./runs"
-RUN_NAME    = os.path.basename(DATA_ROOT.rstrip("/"))
+# Outputs live next to the PNGs, inside the evaluation folder of the run.
+OUTPUT_ROOT = os.path.join(SRC, "srnet_runs")
+RUN_NAME    = "train_imagenet"
 RUN_DIR     = os.path.join(OUTPUT_ROOT, RUN_NAME)
 
-CHECKPOINTS_DIR = os.path.join(RUN_DIR, "checkpoints")
+# Trailing slash: saver() and the checkpoint loader join with "+"
+CHECKPOINTS_DIR = os.path.join(RUN_DIR, "checkpoints") + os.sep
 
 # ---- Training ----
 BATCH_SIZE = 8
@@ -97,80 +89,87 @@ LR         = 1e-3
 NUM_EPOCHS = 100
 
 # ---- Diagnostics ----
-# Ignore any existing checkpoints and start from scratch. Set True for
-# the diagnostic rerun so a corrupted optimizer state from the previous
-# run cannot be silently resumed.
 FRESH_START = True
-
-# Lossless augmentation only (90-degree rotations + flips). Set False to
-# disable augmentation entirely, matching the validation transform --
-# recommended for the first run so train/val processing is identical.
 AUGMENT = False
 
-# Per-epoch curve log, for plotting convergence in the write-up.
 CURVE_CSV = os.path.join(RUN_DIR, "training_curves.csv")
 LOG_FILE  = os.path.join(RUN_DIR, "training.log")
 
-# On a small dataset, a working detector should overfit. Warn if training
-# accuracy has not exceeded this by CHECK_EPOCH.
 OVERFIT_TARGET_ACC = 70.0
 CHECK_EPOCH = 20
 # ──────────────────────────────────────────────────────────
 
-opt = arguments()
+IMG_EXT = (".png", ".pgm", ".jpg", ".jpeg")
 
-# Override the CLI/defaults with the config block above, so this script is
-# self-contained and does not depend on opts/options.py being edited.
+
+def build_split():
+    """Create DATA_ROOT/{train,val,test}/{cover,stego} as symlinks into
+    TRAIN_SOURCE. Skipped if the split already exists."""
+    done_flag = os.path.join(DATA_ROOT, "split_info.txt")
+    if os.path.isfile(done_flag):
+        print(f"Using existing split: {DATA_ROOT}")
+        return
+
+    src_c = os.path.join(TRAIN_SOURCE, "cover")
+    src_s = os.path.join(TRAIN_SOURCE, "stego")
+    for d in (src_c, src_s):
+        if not os.path.isdir(d):
+            sys.exit(f"Source folder not found: {d}")
+
+    cov = {f for f in os.listdir(src_c) if f.lower().endswith(IMG_EXT)}
+    stg = {f for f in os.listdir(src_s) if f.lower().endswith(IMG_EXT)}
+    names = sorted(cov & stg)
+    if not names:
+        sys.exit(f"No matching cover/stego file names in {TRAIN_SOURCE}")
+    if len(names) != len(cov) or len(names) != len(stg):
+        print(f"[WARN] {len(cov)} covers, {len(stg)} stegos, {len(names)} matched. "
+              "Using matched pairs only.")
+
+    rng = random.Random(SPLIT_SEED)
+    rng.shuffle(names)
+    n = len(names)
+    n_tr = int(round(TRAIN_FRAC * n))
+    n_va = int(round(VAL_FRAC * n))
+    splits = {
+        "train": names[:n_tr],
+        "val":   names[n_tr:n_tr + n_va],
+        "test":  names[n_tr + n_va:],
+    }
+
+    lines = [f"source: {TRAIN_SOURCE}", f"seed: {SPLIT_SEED}",
+             "split  new_name  original_name"]
+    for split, files in splits.items():
+        for sub in ("cover", "stego"):
+            os.makedirs(os.path.join(DATA_ROOT, split, sub), exist_ok=True)
+        for i, f in enumerate(sorted(files)):
+            ext = os.path.splitext(f)[1].lower()
+            new = f"{i:06d}{ext}"
+            for sub, src in (("cover", src_c), ("stego", src_s)):
+                dst = os.path.join(DATA_ROOT, split, sub, new)
+                if os.path.lexists(dst):
+                    os.remove(dst)
+                os.symlink(os.path.join(src, f), dst)
+            lines.append(f"{split}  {new}  {f}")
+
+    with open(done_flag, "w") as fh:
+        fh.write("\n".join(lines) + "\n")
+    print(f"Built split in {DATA_ROOT}: "
+          f"train {len(splits['train'])}, val {len(splits['val'])}, "
+          f"test {len(splits['test'])} pairs")
+
+
 def _count_pairs(d):
     """Number of images in a split directory, used when *_SIZE is None."""
     if not os.path.isdir(d):
         sys.exit(f"Dataset directory not found: {d}")
-    n = len([f for f in os.listdir(d) if f.lower().endswith((".png", ".pgm", ".jpg", ".jpeg"))])
+    n = len([f for f in os.listdir(d) if f.lower().endswith(IMG_EXT)])
     if n == 0:
         sys.exit(f"No images found in: {d}")
     return n
 
-opt.cover_path       = COVER_PATH
-opt.stego_path       = STEGO_PATH
-opt.valid_cover_path = VALID_COVER_PATH
-opt.valid_stego_path = VALID_STEGO_PATH
-opt.checkpoints_dir  = CHECKPOINTS_DIR
-opt.batch_size       = BATCH_SIZE
-opt.lr               = LR
-opt.num_epochs       = NUM_EPOCHS
-
-# Counting from disk avoids the silent failure mode where *_SIZE exceeds
-# the number of files present and the loader yields fewer pairs than
-# intended -- or indexes past the end.
-opt.train_size = TRAIN_SIZE if TRAIN_SIZE is not None else _count_pairs(COVER_PATH)
-opt.val_size   = VAL_SIZE   if VAL_SIZE   is not None else _count_pairs(VALID_COVER_PATH)
-
-# Cover and stego counts must match, or pairing is broken.
-for _c, _s, _name in ((COVER_PATH, STEGO_PATH, "train"),
-                      (VALID_COVER_PATH, VALID_STEGO_PATH, "val")):
-    _nc, _ns = _count_pairs(_c), _count_pairs(_s)
-    if _nc != _ns:
-        sys.exit(f"{_name}: cover has {_nc} images but stego has {_ns}. "
-                 "Pairing would be misaligned -- regenerate the dataset.")
-
-os.makedirs(RUN_DIR, exist_ok=True)
-logging.basicConfig(
-    filename=LOG_FILE,
-    format="%(asctime)s %(message)s",
-    level=logging.DEBUG,
-    force=True,   # basicConfig may already have run during imports
-)
-
-device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
-
 
 def build_train_transform(augment: bool):
-    """
-    Steganalysis augmentation must be LOSSLESS. Only 90-degree rotations
-    and mirror flips qualify: they permute pixel positions without
-    resampling, so the embedding residual survives intact. Any other
-    angle interpolates and destroys the signal being detected.
-    """
+    """Lossless augmentation only: 90-degree rotations and mirror flips."""
     if not augment:
         return transforms.ToTensor()
 
@@ -203,6 +202,37 @@ def append_curve_csv(path, row):
 
 if __name__ == "__main__":
 
+    build_split()
+
+    opt = arguments()
+    opt.cover_path       = COVER_PATH
+    opt.stego_path       = STEGO_PATH
+    opt.valid_cover_path = VALID_COVER_PATH
+    opt.valid_stego_path = VALID_STEGO_PATH
+    opt.checkpoints_dir  = CHECKPOINTS_DIR
+    opt.batch_size       = BATCH_SIZE
+    opt.lr               = LR
+    opt.num_epochs       = NUM_EPOCHS
+
+    opt.train_size = TRAIN_SIZE if TRAIN_SIZE is not None else _count_pairs(COVER_PATH)
+    opt.val_size   = VAL_SIZE   if VAL_SIZE   is not None else _count_pairs(VALID_COVER_PATH)
+
+    for _c, _s, _name in ((COVER_PATH, STEGO_PATH, "train"),
+                          (VALID_COVER_PATH, VALID_STEGO_PATH, "val")):
+        _nc, _ns = _count_pairs(_c), _count_pairs(_s)
+        if _nc != _ns:
+            sys.exit(f"{_name}: cover has {_nc} images but stego has {_ns}.")
+
+    os.makedirs(RUN_DIR, exist_ok=True)
+    logging.basicConfig(
+        filename=LOG_FILE,
+        format="%(asctime)s %(message)s",
+        level=logging.DEBUG,
+        force=True,
+    )
+
+    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+
     train_data = dataset.DatasetLoad(
         opt.cover_path,
         opt.stego_path,
@@ -217,17 +247,9 @@ if __name__ == "__main__":
         transform=transforms.ToTensor(),
     )
 
-    # Creating training and validation loader.
-    train_loader = DataLoader(
-        train_data, batch_size=opt.batch_size, shuffle=True
-    )
-    valid_loader = DataLoader(
-        val_data, batch_size=opt.batch_size, shuffle=False
-    )
+    train_loader = DataLoader(train_data, batch_size=opt.batch_size, shuffle=True)
+    valid_loader = DataLoader(val_data, batch_size=opt.batch_size, shuffle=False)
 
-    # ---- report what the loaders actually see ----
-    # A single batch per epoch means metrics are computed over one batch
-    # and the network sees a fraction of the intended data.
     print("=" * 66)
     print("RUN")
     print(f"  run name      : {RUN_NAME}")
@@ -236,11 +258,8 @@ if __name__ == "__main__":
     print(f"  curves        : {CURVE_CSV}")
     print("-" * 66)
     print("DATA")
-    print(f"  root          : {DATA_ROOT}")
-    print(f"  train cover   : {opt.cover_path}")
-    print(f"  train stego   : {opt.stego_path}")
-    print(f"  val cover     : {opt.valid_cover_path}")
-    print(f"  val stego     : {opt.valid_stego_path}")
+    print(f"  source        : {TRAIN_SOURCE}")
+    print(f"  split root    : {DATA_ROOT}")
     print(f"  train_size    : {opt.train_size}   val_size: {opt.val_size}")
     print(f"  train pairs   : {len(train_data)}   batches: {len(train_loader)}")
     print(f"  val pairs     : {len(val_data)}   batches: {len(valid_loader)}")
@@ -252,15 +271,12 @@ if __name__ == "__main__":
 
     if len(train_loader) <= 1:
         print("\n[WARN] Only one training batch per epoch. Check opt.train_size")
-        print("       and the dataset paths -- the network is seeing a fraction")
-        print("       of the intended data.\n")
+        print("       and the dataset paths.\n")
 
-    # model creation and initialization.
     model = Srnet()
     model = model.apply(weights_init)
     model.to(device)
 
-    # Loss function and Optimizer
     loss_fn = nn.NLLLoss()
     optimizer = torch.optim.Adamax(
         model.parameters(),
@@ -273,8 +289,7 @@ if __name__ == "__main__":
     check_point = None if FRESH_START else latest_checkpoint()
     if not check_point:
         START_EPOCH = 1
-        if not os.path.exists(opt.checkpoints_dir):
-            os.makedirs(opt.checkpoints_dir)
+        os.makedirs(opt.checkpoints_dir, exist_ok=True)
         if FRESH_START:
             print("FRESH_START=True -- ignoring any existing checkpoints.")
         else:
@@ -285,11 +300,12 @@ if __name__ == "__main__":
         START_EPOCH = ckpt["epoch"] + 1
         model.load_state_dict(ckpt["model_state_dict"])
         optimizer.load_state_dict(ckpt["optimizer_state_dict"])
-
         print("Model Loaded from epoch " + str(START_EPOCH) + "..")
 
     init_curve_csv(CURVE_CSV)
     best_train_acc = 0.0
+    best_valid_loss = float("inf")
+    best_epoch = 0
 
     print(f"\nchance-level loss (ln 2) = {np.log(2):.5f}")
     print("training loss must fall clearly below this for learning to be happening\n")
@@ -300,40 +316,28 @@ if __name__ == "__main__":
         validation_loss = []
         validation_accuracy = []
 
-        # Training
         model.train()
         st_time = time.time()
         adjust_learning_rate(optimizer, epoch)
 
         for i, train_batch in enumerate(train_loader):
-            # Move individual components of the dictionary to the device
             cover = train_batch["cover"].to(device)
             stego = train_batch["stego"].to(device)
             label_0 = train_batch["label"][0].to(device)
             label_1 = train_batch["label"][1].to(device)
 
-            # Concatenate the cover and stego images, as well as the labels
-            images = torch.cat((cover, stego), 0)
-            labels = torch.cat((label_0, label_1), 0)
+            images = torch.cat((cover, stego), 0).to(device, dtype=torch.float)
+            labels = torch.cat((label_0, label_1), 0).to(device, dtype=torch.long)
 
-            # Ensure images and labels are in the correct data types
-            images = images.to(device, dtype=torch.float)
-            labels = labels.to(device, dtype=torch.long)
-
-            # Forward pass
             optimizer.zero_grad()
             outputs = model(images)
             loss = loss_fn(outputs, labels)
             loss.backward()
             optimizer.step()
-            # NOTE: the original called optimizer.step() a second time here.
-            # Removed -- see module docstring.
 
             training_loss.append(loss.item())
             prediction = outputs.data.max(1)[1]
-            accuracy = (
-                prediction.eq(labels.data).sum() * 100.0 / (labels.size()[0])
-            )
+            accuracy = prediction.eq(labels.data).sum() * 100.0 / labels.size()[0]
             training_accuracy.append(accuracy.item())
 
             sys.stdout.write(
@@ -346,29 +350,19 @@ if __name__ == "__main__":
 
         end_time = time.time()
 
-        # Validation
         model.eval()
         with torch.no_grad():
-
             for i, val_batch in enumerate(valid_loader):
                 images = torch.cat((val_batch["cover"], val_batch["stego"]), 0)
-                labels = torch.cat(
-                    (val_batch["label"][0], val_batch["label"][1]), 0
-                )
-
+                labels = torch.cat((val_batch["label"][0], val_batch["label"][1]), 0)
                 images = images.to(device, dtype=torch.float)
                 labels = labels.to(device, dtype=torch.long)
 
                 outputs = model(images)
-
                 loss = loss_fn(outputs, labels)
                 validation_loss.append(loss.item())
                 prediction = outputs.data.max(1)[1]
-                accuracy = (
-                    prediction.eq(labels.data).sum()
-                    * 100.0
-                    / (labels.size()[0])
-                )
+                accuracy = prediction.eq(labels.data).sum() * 100.0 / labels.size()[0]
                 validation_accuracy.append(accuracy.item())
 
         avg_train_loss = sum(training_loss) / len(training_loss)
@@ -396,21 +390,12 @@ if __name__ == "__main__":
             optimizer.param_groups[0]["lr"], epoch_seconds,
         ])
 
-        # ---- overfit check ----
-        # On a small dataset, a functioning detector should be able to fit
-        # the training set even if it cannot generalize. Failure to do so
-        # points at a mechanical problem rather than insufficient data.
         if epoch == CHECK_EPOCH and best_train_acc < OVERFIT_TARGET_ACC:
             print("\n" + "!" * 66)
             print(f"[DIAGNOSTIC] After {CHECK_EPOCH} epochs, best training accuracy is")
-            print(f"  {best_train_acc:.2f}% -- below the {OVERFIT_TARGET_ACC:.0f}% a working detector")
-            print("  should reach on a small set. The network is not fitting the")
-            print("  training data at all, which indicates a mechanical problem")
-            print("  rather than a data-scale one. Worth checking:")
-            print(f"    - learning rate (currently {optimizer.param_groups[0]['lr']}) and adjust_learning_rate()")
-            print("    - what dataset.py does with 128x128 RGB vs the model's")
-            print("      Type1(1, 64) single-channel 256x256 input")
-            print("    - that cover/stego pairing is correct in DatasetLoad")
+            print(f"  {best_train_acc:.2f}% -- below {OVERFIT_TARGET_ACC:.0f}%. The network is not")
+            print("  fitting the training data. Check the learning rate, what")
+            print("  dataset.py does with 128x128 RGB input, and cover/stego pairing.")
             print("!" * 66 + "\n")
 
         state = {
@@ -427,18 +412,23 @@ if __name__ == "__main__":
 
         saver(state, opt.checkpoints_dir, epoch)
 
+        # Also keep the checkpoint with the lowest validation loss
+        if avg_valid_loss < best_valid_loss:
+            best_valid_loss = avg_valid_loss
+            best_epoch = epoch
+            torch.save(state, os.path.join(RUN_DIR, "best.pt"))
+
     print("\n" + "=" * 66)
     print("SUMMARY")
     print(f"  best training accuracy : {best_train_acc:.2f}%")
+    print(f"  best valid loss        : {best_valid_loss:.5f} at epoch {best_epoch}")
     print(f"  final train loss       : {avg_train_loss:.5f}  (chance = {np.log(2):.5f})")
     print(f"  final valid loss       : {avg_valid_loss:.5f}")
+    print(f"  best checkpoint        : {os.path.join(RUN_DIR, 'best.pt')}")
     print(f"  curves written to      : {CURVE_CSV}")
     if best_train_acc < OVERFIT_TARGET_ACC:
         print("\n  Training accuracy never rose meaningfully above chance.")
-        print("  This run does NOT support any conclusion about detectability --")
-        print("  the detector did not learn. Debug before interpreting AUC.")
+        print("  This run does NOT support any conclusion about detectability.")
     else:
-        print("\n  Detector fit the training data. Validation behaviour is now")
-        print("  meaningful: a train/valid gap indicates genuine difficulty")
-        print("  generalizing to the embedding, not a broken pipeline.")
+        print("\n  Detector fit the training data. Validation behaviour is meaningful.")
     print("=" * 66)
