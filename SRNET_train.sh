@@ -25,4 +25,4 @@ module load python/3.10.14
 
 
 #python3 -u train.py
-python3 -u test_all.py
+python3 -u test.py
